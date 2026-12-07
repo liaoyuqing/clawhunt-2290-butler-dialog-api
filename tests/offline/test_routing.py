@@ -1,4 +1,4 @@
-"""Confidence bands and the exact-match gate, without a database."""
+"""Confidence bands and the configured threshold, without a database."""
 
 from __future__ import annotations
 
@@ -15,16 +15,21 @@ def test_confidence_bands():
     assert classify_score(None) == "handoff"
 
 
-def test_exact_match_can_answer_only_above_threshold():
-    assert route_confidence(1.0, threshold=0.82, exact_match=True) == "kb_answer"
-    assert route_confidence(1.0, threshold=1.01, exact_match=True) == "ai_draft"
+def test_threshold_is_the_direct_answer_boundary():
+    assert route_confidence(1.0, threshold=0.82) == "kb_answer"
+    assert route_confidence(0.95, threshold=0.82) == "kb_answer"
+    assert route_confidence(0.86, threshold=0.82) == "kb_answer"
+    assert route_confidence(0.82, threshold=0.82) == "kb_answer"
+    assert route_confidence(0.81, threshold=0.82) == "ai_draft"
 
 
-def test_similarity_never_produces_a_direct_answer():
-    assert route_confidence(0.95, threshold=0.82, exact_match=False) == "ai_draft"
-    assert route_confidence(0.89, threshold=0.5, exact_match=False) == "ai_draft"
+def test_below_threshold_uses_draft_and_handoff_bands():
+    assert route_confidence(0.6, threshold=0.82) == "ai_draft"
+    assert route_confidence(0.59, threshold=0.82) == "handoff"
+    assert route_confidence(0.65, threshold=0.7) == "ai_draft"
+    assert route_confidence(0.49, threshold=0.5) == "handoff"
 
 
-def test_low_confidence_hands_off():
-    assert route_confidence(0.59, threshold=0.82, exact_match=False) == "handoff"
-    assert route_confidence(0.59, threshold=0.5, exact_match=False) == "handoff"
+def test_high_threshold_still_routes_a_similarity_hit_to_review():
+    assert route_confidence(0.86, threshold=0.9) == "ai_draft"
+    assert route_confidence(1.0, threshold=1.01) == "ai_draft"

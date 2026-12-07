@@ -22,7 +22,7 @@ from app.config import get_settings
 from app.db import get_db
 from app.domain.routing import route_confidence
 from app.keywords import detect_money_keyword
-from app.models import ButlerMessage, ButlerSession, utcnow
+from app.models import ButlerMembership, ButlerMessage, ButlerSession, utcnow
 from app.rate_limit import RateLimiter, get_rate_limiter
 from app.schemas import (
     CitationOut,
@@ -60,19 +60,22 @@ def _parse_uuid(value: str | None, header_name: str) -> uuid.UUID | None:
     try:
         return uuid.UUID(value)
     except (ValueError, AttributeError, TypeError) as exc:
-        raise HTTPException(status_code=401, detail=f"invalid {header_name} header") from exc
+        raise HTTPException(status_code=403, detail=f"invalid {header_name} header") from exc
 
 
 def get_identity(
+    db: Session = Depends(get_db),
     x_member_id: Annotated[str | None, Header(alias="X-Member-Id")] = None,
     x_org_id: Annotated[str | None, Header(alias="X-Org-Id")] = None,
     x_site_id: Annotated[str | None, Header(alias="X-Site-Id")] = None,
 ) -> MemberIdentity:
-    """Stub authentication boundary for the member mini program.
+    """Identity boundary for the member mini program.
 
-    The real implementation resolves the member from the WeChat login session
-    issued by the member-auth work order. Until then the gateway passes the
-    three headers below, and this dependency is the single place to replace.
+    The gateway, never the public internet, injects the three headers. This
+    dependency validates their shape and then checks the active membership
+    projection so a caller cannot impersonate another org/site by editing a
+    header. The member-auth work order owns the factory that syncs memberships;
+    this repository ships a small read-model table plus a seed helper.
     """
 
     member_id = _parse_uuid(x_member_id, "X-Member-Id")
@@ -81,6 +84,20 @@ def get_identity(
     settings = get_settings()
     org_id = _parse_uuid(x_org_id, "X-Org-Id") or uuid.UUID(settings.default_org_id)
     site_id = _parse_uuid(x_site_id, "X-Site-Id") or uuid.UUID(settings.default_site_id)
+    membership = db.scalar(
+        select(ButlerMembership.id).where(
+            ButlerMembership.org_id == org_id,
+            ButlerMembership.site_id == site_id,
+            ButlerMembership.member_id == member_id,
+            ButlerMembership.status == "active",
+            ButlerMembership.deleted_at.is_(None),
+        )
+    )
+    if membership is None:
+        raise HTTPException(
+            status_code=403,
+            detail="member is not active in this org/site",
+        )
     return MemberIdentity(member_id=member_id, org_id=org_id, site_id=site_id)
 
 
@@ -302,33 +319,31 @@ def send_message(
         query=payload.content,
         limit=5,
     )
-    top_score = hits[0].score if hits else 0.0
-    exact_hit = next((hit for hit in hits if hit.matched_by == "exact"), None)
-    decision = route_confidence(
-        top_score, threshold=threshold, exact_match=exact_hit is not None
-    )
+    top_hit = hits[0] if hits else None
+    top_score = top_hit.score if top_hit is not None else 0.0
+    decision = route_confidence(top_score, threshold=threshold)
 
-    if decision == "kb_answer" and exact_hit is not None:
+    if decision == "kb_answer" and top_hit is not None:
         answer = _add_message(
             db,
             session,
             role="butler",
             source_type="kb_answer",
-            content=exact_hit.content,
+            content=top_hit.content,
             visible_to_member=True,
             citations=[
                 {
-                    "knowledge_id": str(exact_hit.knowledge_id),
-                    "title": exact_hit.title,
-                    "category": exact_hit.category,
-                    "score": exact_hit.score,
+                    "knowledge_id": str(top_hit.knowledge_id),
+                    "title": top_hit.title,
+                    "category": top_hit.category,
+                    "score": top_hit.score,
                 }
             ],
             meta={
-                "confidence": exact_hit.score,
+                "confidence": top_hit.score,
                 "threshold": threshold,
-                "matched_by": "exact",
-                "matched_question": exact_hit.question,
+                "matched_by": top_hit.matched_by,
+                "matched_question": top_hit.question,
             },
         )
         db.commit()

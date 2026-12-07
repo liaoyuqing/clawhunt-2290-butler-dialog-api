@@ -50,6 +50,32 @@ def test_kb_hit_returns_verbatim_answer_with_citations(client, identity, kb):
     assert _draft_count() == 0
 
 
+def test_similarity_hit_above_threshold_returns_matched_answer(client, identity, kb):
+    item = kb[0]
+    question = "访客怎么预约会议室呀？"  # similarity 0.86, above the 0.82 threshold
+    get_stub_service().calls.clear()
+    session_id, _ = create_session(client, identity)
+
+    response = send_message(client, identity, session_id, question)
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["status"] == "kb_answered"
+    answers = [m for m in body["messages"] if m["source_type"] == "kb_answer"]
+    assert len(answers) == 1
+    assert answers[0]["content"] == item["answer"]
+    citation = answers[0]["citations"][0]
+    assert citation["knowledge_id"] == str(
+        knowledge_uuid(
+            uuid.UUID(DATASET["org_id"]),
+            uuid.UUID(DATASET["site_id"]),
+            item["question"],
+        )
+    )
+    assert citation["score"] >= get_settings().butler_kb_threshold
+    assert all(call["method"] != "generate_draft" for call in get_stub_service().calls)
+    assert _draft_count() == 0
+
+
 def test_kb_hit_does_not_call_generation(client, identity, kb):
     item = kb[1]
     session_id, _ = create_session(client, identity)

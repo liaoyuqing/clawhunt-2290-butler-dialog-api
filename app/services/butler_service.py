@@ -69,7 +69,6 @@ class ButlerService(Protocol):
 
 
 _NORMALIZE_RE = re.compile(r"[^\w]+", re.UNICODE)
-SIMILARITY_CAP = 0.89
 
 
 def normalize_question(text: str) -> str:
@@ -124,26 +123,19 @@ def score_question(query: str, question: str, keywords: list[str]) -> float:
     return round(min(score, 1.0), 4)
 
 
-def match_knowledge(
-    query: str,
-    question: str,
-    keywords: list[str],
-    *,
-    similarity_cap: float = SIMILARITY_CAP,
-) -> tuple[float, str]:
+def match_knowledge(query: str, question: str, keywords: list[str]) -> tuple[float, str]:
     """Return (score, matched_by) for one knowledge row.
 
-    Only a normalized exact question match scores 1.0 with matched_by=exact.
-    Similarity is capped below the direct-answer band so a high bigram score can
-    never be mistaken for a verbatim knowledge answer.
+    A normalized exact question match is reported as 1.0/exact for auditability.
+    Any other hit keeps its real similarity score; the routing threshold decides
+    whether that score is enough to return the matched answer verbatim.
     """
 
     query_norm = normalize_question(query)
     question_norm = normalize_question(question)
     if query_norm and query_norm == question_norm:
         return 1.0, "exact"
-    raw = score_question(query, question, keywords)
-    return round(min(raw, similarity_cap), 4), "similarity"
+    return score_question(query, question, keywords), "similarity"
 
 
 class StubButlerService:

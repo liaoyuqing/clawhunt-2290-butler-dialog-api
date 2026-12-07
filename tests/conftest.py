@@ -35,9 +35,11 @@ from sqlalchemy import text  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.db import SessionLocal, engine  # noqa: E402
 from app.main import app  # noqa: E402
-from app.seed import seed_knowledge  # noqa: E402
+from app.seed import seed_knowledge, seed_membership  # noqa: E402
 
-BUSINESS_TABLES = "butler_events, butler_messages, butler_sessions, butler_knowledge"
+BUSINESS_TABLES = (
+    "butler_events, butler_messages, butler_sessions, butler_knowledge, butler_memberships"
+)
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -88,12 +90,24 @@ def client() -> TestClient:
         yield test_client
 
 
-def make_headers(member_id: uuid.UUID | None = None) -> dict[str, str]:
-    return {
-        "X-Member-Id": str(member_id or uuid.uuid4()),
+def make_headers(
+    member_id: uuid.UUID | None = None, *, with_membership: bool = True
+) -> dict[str, str]:
+    member = member_id or uuid.uuid4()
+    headers = {
+        "X-Member-Id": str(member),
         "X-Org-Id": DATASET["org_id"],
         "X-Site-Id": DATASET["site_id"],
     }
+    if with_membership:
+        with SessionLocal() as db:
+            seed_membership(
+                db,
+                org_id=uuid.UUID(DATASET["org_id"]),
+                site_id=uuid.UUID(DATASET["site_id"]),
+                member_id=member,
+            )
+    return headers
 
 
 @pytest.fixture

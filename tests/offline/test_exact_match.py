@@ -48,10 +48,10 @@ def test_paraphrase_is_similarity_not_exact():
     assert 0.6 <= score < 0.9
 
 
-def test_high_bigram_but_not_verbatim_is_capped():
+def test_high_bigram_but_not_verbatim_keeps_real_similarity():
     item = DATASET["items"][0]
     score, matched_by = match_knowledge(
         "访客如何预约会议室的啊", item["question"], list(item["keywords"])
     )
     assert matched_by == "similarity"
-    assert score < 0.9
+    assert score >= 0.9

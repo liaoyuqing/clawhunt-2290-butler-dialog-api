@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import uuid
 
+from sqlalchemy import select
+
 from app.db import SessionLocal
-from app.models import ButlerSession
+from app.models import ButlerMembership, ButlerSession
 from tests.conftest import make_headers
 from tests.support import create_session
 
@@ -71,6 +73,62 @@ def test_missing_member_header_is_rejected(client):
         json={"entry_page": "pages/home", "entry_context": {}},
     )
     assert response.status_code == 401
+
+
+def test_forged_org_without_membership_is_rejected(client):
+    headers = make_headers()
+    forged = {**headers, "X-Org-Id": str(uuid.uuid4())}
+    response = client.post(
+        "/api/mini/butler/sessions",
+        headers=forged,
+        json={"entry_page": "pages/home", "entry_context": {}},
+    )
+    assert response.status_code == 403
+    assert "not active" in response.json()["detail"]
+
+
+def test_unknown_member_without_membership_is_rejected(client):
+    headers = make_headers(with_membership=False)
+    response = client.post(
+        "/api/mini/butler/sessions",
+        headers=headers,
+        json={"entry_page": "pages/home", "entry_context": {}},
+    )
+    assert response.status_code == 403
+
+
+def test_inactive_membership_is_rejected(client):
+    headers = make_headers()
+    with SessionLocal() as db:
+        membership = db.scalar(
+            select(ButlerMembership).where(
+                ButlerMembership.member_id == uuid.UUID(headers["X-Member-Id"]),
+                ButlerMembership.org_id == uuid.UUID(headers["X-Org-Id"]),
+                ButlerMembership.site_id == uuid.UUID(headers["X-Site-Id"]),
+            )
+        )
+        assert membership is not None
+        membership.status = "disabled"
+        db.commit()
+
+    response = client.post(
+        "/api/mini/butler/sessions",
+        headers=headers,
+        json={"entry_page": "pages/home", "entry_context": {}},
+    )
+    assert response.status_code == 403
+
+
+def test_non_uuid_identity_header_is_rejected(client):
+    headers = make_headers()
+    headers["X-Member-Id"] = "not-a-uuid"
+    response = client.post(
+        "/api/mini/butler/sessions",
+        headers=headers,
+        json={"entry_page": "pages/home", "entry_context": {}},
+    )
+    assert response.status_code == 403
+    assert "invalid X-Member-Id" in response.json()["detail"]
 
 
 def test_foreign_session_is_not_visible(client):

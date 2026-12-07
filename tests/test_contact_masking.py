@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 
+from app.config import get_settings
 from app.domain.review import edit_and_approve
 from app.db import SessionLocal
 from app.security import CONTACT_PLACEHOLDER, mask_contacts
@@ -31,7 +32,10 @@ def test_mask_landline_and_qq():
     assert "12345678" not in masked
 
 
-def test_masked_draft_content_on_member_read(client, identity, kb):
+def test_masked_draft_content_on_member_read(
+    client, identity, kb, monkeypatch
+):
+    monkeypatch.setattr(get_settings(), "butler_kb_threshold", 0.9)
     session_id, _ = create_session(client, identity)
     response = send_message(client, identity, session_id, "访客怎么预约会议室呀？")
     assert response.status_code == 201, response.text

@@ -1,6 +1,6 @@
 # 会员空间管家对话接口（S3-MINI-079）
 
-会员端管家会话 API。问题归一化后与已审核知识的 question 完全一致且达到阈值时，逐字返回知识原文并附来源；相似但非逐字的问法不会直答，而是生成 AI 草稿进入 L1 人工复核队列，复核通过后才对会员可见。涉及费用、价格、合同等金额语义的问题不进入 AI 生成，直接转人工。
+会员端管家会话 API。问题归一化后与已审核知识的 question 完全一致，或相似度达到阈值时，逐字返回命中知识答案并附来源；低于阈值时生成 AI 草稿进入 L1 人工复核队列，复核通过后才对会员可见。涉及费用、价格、合同等金额语义的问题不进入 AI 生成，直接转人工。
 
 本仓库是独立可运行的交付件：包含 FastAPI 服务、SQLAlchemy 2 模型、Alembic 迁移、30 条虚构知识/问答评测集、复核领域函数，以及连接真实 PostgreSQL 16 与 Redis 的集成测试。
 
@@ -8,8 +8,8 @@
 
 - 会员管家会话：创建或复用当前 active 会话，记录入口页面与入口上下文。
 - 消息收发：1–500 字校验，同一会员每分钟最多 10 条。
-- 已审核知识直答：去空白/全半角/标点/大小写归一后与知识 question 完全一致、且达到阈值时返回 `kb_answer`，正文与知识库答案逐字一致，并返回引用来源。
-- AI 草稿复核：相似但非逐字的问法生成草稿，落库为 `pending` 且 `visible_to_member=false`，会员只能看到系统提示；相似度过低时直接转人工。
+- 已审核知识直答：归一化后与知识 question 完全一致，或相似度达到 `BUTLER_KB_THRESHOLD`（默认 0.82）时返回 `kb_answer`；正文直接取命中知识答案原文，不重写，并返回引用来源。
+- AI 草稿复核：低于阈值的问法按置信度分流，达到草稿下限时落库为 `pending` 且 `visible_to_member=false`，会员只能看到系统提示；相似度过低时直接转人工。
 - 复核流转：`approve_draft`、`edit_and_approve`、`reject_draft`、`list_pending_drafts` 四个领域函数，带行锁、幂等与状态冲突保护；批准时写入 outbox 并发布 `butler.reply_ready`。
 - 增量拉取：`after` 游标只返回会员可见消息；未读数按会话统计。
 - 安全边界：金额关键词转人工；联系方式出站脱敏。
@@ -27,7 +27,7 @@ app/
   api/mini_butler.py      # 4 个会员端接口与消息编排
   domain/review.py        # 复核领域函数（工作台调用）
   services/butler_service.py  # ButlerService 协议 + 离线桩
-  models.py               # 4 张业务表
+  models.py               # 5 张业务表
   schemas.py              # 请求/响应契约
   security.py             # 联系方式脱敏
   keywords.py             # 金额关键词
@@ -37,7 +37,7 @@ app/
 alembic/                  # 迁移
 data/knowledge_qa_30.json # 30 条虚构知识/问答
 docs/                     # 验收映射、实测日志、OpenAPI
-tests/                    # 64 个离线单测 + 32 个集成用例
+tests/                    # 64 个离线单测 + 37 个集成用例
 ```
 
 ## 3. 本地运行
@@ -53,13 +53,13 @@ export DATABASE_URL='postgresql+psycopg://butler_user:change_me@database.interna
 export REDIS_URL='redis://cache.internal:6379/0'
 
 alembic upgrade head
-python -m app.seed                 # 写入 30 条虚构知识，可重复执行
-uvicorn app.main:app --host 0.0.0.0 --port 8000
+python -m app.seed --member-id 11111111-1111-4111-8111-111111111111
+uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 健康检查：`GET /healthz`；OpenAPI：`docs/openapi.json` 或运行后的 `/docs`。
 
-会员身份边界（本工单用桩）：请求头 `X-Member-Id`、`X-Org-Id`、`X-Site-Id` 均为 UUID。`X-Member-Id` 缺失返回 401；org/site 缺省时使用配置中的演示值。正式环境由会员登录工单签发身份，替换 `app/api/mini_butler.py::get_identity` 即可，业务层无需改动。
+会员身份边界（本工单用桩）：请求头 `X-Member-Id`、`X-Org-Id`、`X-Site-Id` 均为 UUID。`X-Member-Id` 缺失返回 401；任一 UUID 非法、或该会员在目标 org/site 没有 active membership 时返回 403。org/site 缺省时使用配置中的演示值。服务默认只绑定回环地址，生产环境由网关/反向代理注入这三个身份头并限定来源，服务本身不直接暴露公网。正式环境由会员登录工单签发身份，替换 `app/api/mini_butler.py::get_identity` 即可，业务层无需改动。
 
 ## 4. 数据模型
 
@@ -71,6 +71,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 | `butler_messages` | 会话消息 | `role`=member/butler/system；`source_type`=member_text/kb_answer/ai_draft/system_prompt/human_reply；`review_status`=pending/approved/rejected；`citations`、`ai_draft`、`meta` 为 JSONB；`seq` 为单调插入序号，分页与展示按它排序，避免粗粒度系统时钟导致 `created_at` 相同 |
 | `butler_events` | 事件 outbox | `(event_type, aggregate_id)` 唯一，保证重复批准不产生重复事件 |
 | `butler_knowledge` | 已发布知识读模型 | 知识库工单是事实源；这里是检索桩读取的本地投影，`status` 必须为 `published` |
+| `butler_memberships` | 会员身份读模型 | 网关身份头的 org/site/member 组合必须命中 active 行；会员/空间工单为事实源，本仓库提供 seed 与只读校验 |
 
 ## 5. 接口
 
@@ -108,7 +109,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 }
 ```
 
-**相似但非逐字响应（节选）：**
+**低于阈值、生成草稿待复核响应（节选）：**
 
 ```json
 {
@@ -135,9 +136,9 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 1. 校验会话归属与限流；先记会员消息，再判定意图。
 2. 命中金额关键词（费用、价格、多少钱、报价、合同、发票、收费、计费、账单、付款、押金、定金、租金、折扣、优惠、预算、成本）：写转人工系统提示，`stub.calls` 中不会出现 `generate_draft`。
-3. 对每条已发布知识调用 `match_knowledge`：问题经 NFKC、casefold、去空白/标点后与知识 question **完全相等**时返回 `score=1.0, matched_by=exact`；否则只计算字符 bigram，并把 similarity 分数封顶在 0.89。
-4. 只有 `matched_by=exact` 且 `score >= BUTLER_KB_THRESHOLD`（默认 0.82）才写 `kb_answer`，正文直接取知识答案原文，引用写入 `citations`。相似度再高也不会被当逐字答案直出。
-5. 非直答按置信度分流：相似度 `0.6–0.9` 调用 `generate_draft`，草稿写为 `ai_draft`、`review_status=pending`、`visible_to_member=false`，另写系统提示；相似度 `<0.6` 不调用生成，直接返回转人工系统提示与选项。会员 GET 看不到草稿。
+3. 对每条已发布知识调用 `match_knowledge`：问题经 NFKC、casefold、去空白/标点后与知识 question **完全相等**时返回 `score=1.0, matched_by=exact`；否则计算真实字符 bigram Dice 相似度，不做封顶，`matched_by=similarity`。
+4. 取 top1 命中；只要 `score >= BUTLER_KB_THRESHOLD`（默认 0.82）就写 `kb_answer`，exact 与 similarity 都走同一门槛。正文直接取命中知识 answer 原文，引用写入 `citations`，响应 meta 记录 `matched_by` 与实际分数。因此“问法不同但语义匹配且达到阈值”也能直答，答案仍来自已审核知识，不是模型生成。
+5. 低于阈值按置信度分流：`0.6–阈值` 调用 `generate_draft`，草稿写为 `ai_draft`、`review_status=pending`、`visible_to_member=false`，另写系统提示；`<0.6` 不调用生成，直接返回转人工系统提示与选项。会员 GET 看不到草稿。
 6. 管家工作台调用复核函数：批准后 `visible_to_member=true`，同一事务写 `butler_events`，提交后发布 Redis 频道 `butler.events` 的 `butler.reply_ready`；编辑批准保留 `ai_draft.original_content`；拒绝不发布事件。
 7. 所有出站消息统一经过联系方式脱敏（手机、座机、邮箱、微信、QQ），占位符为 `[联系方式已隐藏]`。
 
@@ -147,7 +148,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 | 条款 | 实现 | 验证 |
 | --- | --- | --- |
-| 命中阈值逐字直答并带来源 | 归一化完全相等才置 `matched_by=exact` 并取该条 answer 原文；`citations` 记录 knowledge_id/title/category/score | `test_messages_kb.py::test_kb_hit_returns_verbatim_answer_with_citations`、`test_eval_set_all_30_questions_are_answered_verbatim`、`tests/offline/test_exact_match.py` |
+| 命中阈值逐字直答并带来源 | exact 或 similarity `>=` 阈值均可直答；content 始终取命中知识 answer 原文；`citations` 记录 knowledge_id/title/category/score | `test_kb_hit_returns_verbatim_answer_with_citations`、`test_similarity_hit_above_threshold_returns_matched_answer`、`test_eval_set_all_30_questions_are_answered_verbatim`、`tests/offline/test_exact_match.py` |
 | 未命中会员只见系统提示，GET 不返回 pending 草稿 | 草稿 `visible_to_member=false`；系统提示 `visible_to_member=true` | `test_review_flow.py::test_pending_draft_is_not_visible_and_system_prompt_is_returned` |
 | 批准后草稿出现在 GET 且发事件 | `approve_draft` 置可见并写 outbox；`after_commit` 发布 | `test_review_flow.py::test_approve_makes_draft_visible_and_emits_event` |
 | 金额关键词不生成、转人工 | `detect_money_keyword` 在检索和生成之前短路 | `test_money_handoff.py`（6 个关键词参数化，断言 `stub.calls == []`、无草稿） |
@@ -165,7 +166,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 python -m pytest -q -m "not db"
 ```
 
-本机实测：`64 passed, 32 deselected, 1 warning in 1.67s`。
+本机实测：`64 passed, 37 deselected, 1 warning in 1.39s`。
 
 **全量命令（真实 PostgreSQL 16 + Redis）：**
 
@@ -175,9 +176,9 @@ export TEST_REDIS_URL='redis://cache.internal:6379/15'
 python -m pytest -q
 ```
 
-本机实测：`96 passed, 1 warning in 120.63s (0:02:00)`。
+本机实测（已有测试库升级后）：`101 passed, 1 warning in 102.67s`；另在空库首次执行迁移后全量：`101 passed, 1 warning in 109.75s`。
 
-覆盖：归一化精确匹配与 30 条评测集、相似问法不直答、阈值分流（>=0.9 直答 / 0.6–0.9 草稿 / <0.6 转人工）、会话创建/复用/越权、500 字边界、增量游标、复核批准/编辑/拒绝/队列、事件 outbox 与 Redis 频道、金额关键词、第 11 条限流、跨会员隔离、联系方式脱敏。完整记录见 `docs/test-log.md`。
+覆盖：归一化精确匹配与 30 条评测集、similarity 达阈值直答且答案取知识原文、阈值以下草稿/转人工、身份 UUID 与 active membership 校验（伪造 org、未知会员、disabled、非 UUID 均 403）、会话创建/复用/越权、500 字边界、增量游标、复核批准/编辑/拒绝/队列、事件 outbox 与 Redis 频道、金额关键词、第 11 条限流、跨会员隔离、联系方式脱敏。完整记录见 `docs/test-log.md`。
 
 ## 9. 配置
 
@@ -197,14 +198,14 @@ python -m pytest -q
 
 1. **AI 服务**：`app/services/butler_service.py::ButlerService` 固定两个方法 `search_knowledge` 与 `generate_draft`，输入含 org/site/session/query/context，输出 `KnowledgeHit` / `DraftResult`。当前 `StubButlerService` 用字符 bigram Dice + 关键词加权，完全离线；接入真实模型时实现同一协议并替换 `get_butler_service` 即可，API 层无需改动。
 2. **知识库**：以 `butler_knowledge` 读模型为准，`status=published`、未软删、同 org 且同 site 或全局 site 的条目参与检索。知识发布工单负责同步本表。
-3. **会员身份**：`get_identity` 是唯一身份入口；当前信任网关注入的三个 UUID 头，正式环境替换为微信登录会话解析。
+3. **会员身份**：`get_identity` 是唯一身份入口；当前校验网关注入的三个 UUID 头，并查询 `butler_memberships` 的 active 行，防止改写 org/site 头横向越权。会员/空间工单负责同步该读模型；正式环境替换为微信登录会话解析后仍保留同一校验点。
 4. **复核工作台**：调用 `app/domain/review.py` 的四个函数；工作台可使用 `list_pending_drafts(org_id, site_id, limit)` 拉队列。批准/编辑/拒绝均带 `reviewer_id`，状态冲突抛 `ReviewConflictError`，不存在抛 `DraftNotFoundError`。
 5. **通知/订阅**：消费 Redis `butler.events` 的 `butler.reply_ready`；事件同时落 `butler_events`，消费者可用 `event_id` 去重，宕机后可按 outbox 补发。
 
 ## 11. 已知边界与风险
 
 - 会员身份是桩，生产必须接入会员登录工单，否则请求头可伪造。
-- 检索桩只用于离线验收；真实语义检索/生成由 AI 模块替换，阈值 0.82 需按真实分布回归调参。相似度封顶 0.89 且只有 exact 可直答，避免高 bigram 被误判为逐字命中。
+- 检索桩只用于离线验收；真实语义检索/生成由 AI 模块替换。阈值 0.82 是演示值，similarity 达阈值即直答，需按真实语义分布回归调参，避免把“字面相近但语义不同”的问题直答出去。
 - 相似度 <0.6 直接转人工，不生成低质量草稿；这是对原“未命中即草稿”的收紧，产品若要求全部落草稿可调整 `route_confidence` 的下限。
 - 单会员在单 org 下只保留一条 active 会话；如产品要求多会话，需要调整部分唯一索引与创建接口语义。
 - Redis 故障时限流降级为单进程内存窗口，多实例部署下不精确；生产应保证 Redis 高可用。

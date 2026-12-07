@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import uuid
 
+import pytest
 import redis
 from sqlalchemy import func, select
 
@@ -18,9 +19,17 @@ from app.domain.review import (
     reject_draft,
 )
 from app.models import ButlerEvent, ButlerMessage
+from tests.conftest import make_headers
 from tests.support import create_session, latest_draft_id, send_message
 
 MISS_QUESTION = "访客怎么预约会议室呀？"
+
+
+@pytest.fixture(autouse=True)
+def _review_threshold(monkeypatch):
+    """Keep this file in the draft band so review paths are exercised."""
+
+    monkeypatch.setattr(get_settings(), "butler_kb_threshold", 0.9)
 
 
 def _create_pending(client, identity, kb):
@@ -184,10 +193,7 @@ def test_reject_keeps_draft_hidden_and_emits_no_event(client, identity, kb):
 
 def test_review_queue_lists_only_pending_drafts(client, identity, kb):
     first_session, first_draft = _create_pending(client, identity, kb)
-    second_identity = {
-        **identity,
-        "X-Member-Id": str(uuid.uuid4()),
-    }
+    second_identity = make_headers()
     _create_pending(client, second_identity, kb)
 
     with SessionLocal() as db:
