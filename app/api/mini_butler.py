@@ -45,7 +45,6 @@ router = APIRouter(prefix="/api/mini/butler", tags=["mini-butler"])
 
 SYSTEM_REVIEW_PROMPT = "问题已转交管家团队，审核后回复你"
 SYSTEM_HANDOFF_PROMPT = "该问题涉及费用、价格、金额或合同信息，AI 不提供金额计算。已转人工管家处理。"
-SYSTEM_UNCERTAIN_PROMPT = "暂时没有匹配到已审核的知识，已为你转接人工管家。"
 
 
 class MemberIdentity(BaseModel):
@@ -351,29 +350,6 @@ def send_message(
             session_id=session.id,
             status="kb_answered",
             messages=[_message_out(member_message), _message_out(answer)],
-        )
-
-    if decision == "handoff":
-        handoff_message = _add_message(
-            db,
-            session,
-            role="system",
-            source_type="system_prompt",
-            content=SYSTEM_UNCERTAIN_PROMPT,
-            visible_to_member=True,
-            meta={
-                "handoff": True,
-                "handoff_reason": "low_confidence",
-                "top_kb_score": top_score,
-                "options": [{"type": "handoff", "label": "转人工"}],
-            },
-        )
-        db.commit()
-        return SendMessageOut(
-            session_id=session.id,
-            status="handoff_required",
-            messages=[_message_out(member_message), _message_out(handoff_message)],
-            handoff=HandoffOut(required=True),
         )
 
     try:

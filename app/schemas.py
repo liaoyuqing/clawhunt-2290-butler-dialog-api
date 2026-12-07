@@ -9,6 +9,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+MAX_ENTRY_CONTEXT_CHARS = 2000
+
 
 class SessionCreate(BaseModel):
     entry_page: str | None = Field(default=None, max_length=128)
@@ -17,9 +19,15 @@ class SessionCreate(BaseModel):
     @field_validator("entry_context")
     @classmethod
     def _limit_context_size(cls, value: dict[str, Any]) -> dict[str, Any]:
-        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-        if len(encoded.encode("utf-8")) > 4096:
-            raise ValueError("entry_context must be at most 4096 bytes when serialized")
+        try:
+            encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("entry_context must be JSON serializable") from exc
+        if len(encoded) > MAX_ENTRY_CONTEXT_CHARS:
+            raise ValueError(
+                f"entry_context must be at most {MAX_ENTRY_CONTEXT_CHARS} characters "
+                "when serialized"
+            )
         return value
 
 

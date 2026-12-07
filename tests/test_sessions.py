@@ -152,6 +152,15 @@ def test_oversized_entry_context_is_rejected(client):
     response = client.post(
         "/api/mini/butler/sessions",
         headers=make_headers(),
-        json={"entry_page": "pages/home", "entry_context": {"blob": "x" * 5000}},
+        json={"entry_page": "pages/home", "entry_context": {"blob": "x" * 2001}},
+    )
+    assert response.status_code == 422
+
+
+def test_non_object_entry_context_is_rejected(client):
+    response = client.post(
+        "/api/mini/butler/sessions",
+        headers=make_headers(),
+        json={"entry_page": "pages/home", "entry_context": "not-an-object"},
     )
     assert response.status_code == 422

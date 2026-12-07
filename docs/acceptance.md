@@ -1,6 +1,6 @@
 # 验收条款与测试证据
 
-对应工单 2290（S3-MINI-079）。离线用例不依赖外部服务；集成用例连接真实 PostgreSQL 16 与 Redis，测试库与 Redis 逻辑库专用于本套件。当前实测：离线 64 passed，全量 101 passed（空库首次迁移后同）。
+对应工单 2290（S3-MINI-079）。离线用例不依赖外部服务；集成用例连接真实 PostgreSQL 16 与 Redis，测试库与 Redis 逻辑库专用于本套件。当前实测：离线 64 passed，全量 103 passed（空库首次迁移后同）。
 
 ## AC1 命中已审核知识时逐字直答并带来源
 
@@ -17,14 +17,13 @@
 
 ## AC2 未命中时会员只看到系统提示，GET 不返回待复核草稿
 
-- 低于直答阈值时按置信度分流：`0.6–阈值` 生成草稿；`<0.6` 不生成，直接转人工。
+- 低于直答阈值且未命中金额关键词时，统一调用 `generate_draft` 生成草稿，没有额外的“低置信直接转人工”档。
 - 草稿落库为 `source_type=ai_draft`、`review_status=pending`、`visible_to_member=false`，同事务写系统提示 `问题已转交管家团队，审核后回复你`，该条可见。
-- 低置信（<0.6）写另一条系统提示 `暂时没有匹配到已审核的知识，已为你转接人工管家。`，不产生草稿、不调用 `generate_draft`。
 - GET 消息只筛 `visible_to_member=true`，因此 pending 草稿不可见；未读数为 0。
 - 证据：
   - `tests/test_review_flow.py::test_pending_draft_is_not_visible_and_system_prompt_is_returned` — 相似问法在阈值 0.9 下产生草稿，断言 GET 仅有 `member_text` + `system_prompt`、正文精确匹配系统提示、草稿正文不出现在响应中、`/unread == 0`。
-  - `tests/test_messages_kb.py::test_low_confidence_question_hands_off_without_generation` — 无关问句返回 `handoff_required`，无 `ai_draft`，桩未收到 `generate_draft`。
-  - `tests/offline/test_routing.py` — 三档边界、阈值即直答边界、similarity 达阈值直答、低置信转人工。
+  - `tests/test_messages_kb.py::test_low_confidence_question_generates_pending_draft` — 相似度接近 0 的非金额问句返回 `pending_review`；桩收到 `generate_draft`，库中草稿为 pending/invisible，会员 GET 只有 member_text + system_prompt、未读 0。
+  - `tests/offline/test_routing.py` — 二元阈值边界：`>= 阈值` 直答，其余（含 0.3、0）一律草稿，不存在 handoff 分支。
 
 ## AC3 批准后草稿出现在 GET 且发出 butler.reply_ready
 
@@ -40,7 +39,7 @@
 
 - `detect_money_keyword` 在知识检索与生成之前短路，命中即写转人工系统提示并返回 `handoff_required`。
 - 关键词：费用、价格、多少钱、报价、合同、发票、收费、计费、账单、付款、押金、定金、租金、折扣、优惠、预算、成本。
-- 证据：`tests/test_money_handoff.py::test_money_question_is_handed_off_without_generation`（6 个问题参数化）— 断言 `handoff.required=true`、`options=[{type:handoff,label:转人工}]`、系统提示含“转人工”、`get_stub_service().calls == []`、数据库无 `ai_draft`。
+- 证据：`tests/test_money_handoff.py::test_money_question_is_handed_off_without_generation`（6 个问题参数化）与 `test_low_similarity_money_question_still_does_not_generate`（低相似金额问句）— 断言 `handoff.required=true`、`options=[{type:handoff,label:转人工}]`、系统提示含“转人工”、`get_stub_service().calls == []`、数据库无 `ai_draft`。
 - 离线证据：`tests/offline/test_keywords.py` — 17 个关键词逐一命中，非金额问句不误报。
 
 ## AC5 同一会员 1 分钟内第 11 条返回 429
@@ -54,7 +53,8 @@
 
 - 身份头：三个 UUID 头缺一不可；missing `X-Member-Id` 为 401；任一 UUID 格式非法为 403；`butler_memberships` 中无该 org/site/member 的 active 行也是 403。`get_identity` 是唯一入口，生产由网关注入、服务只绑定回环地址，不直接暴露公网。
 - 身份证据：`tests/test_sessions.py` 覆盖 `test_missing_member_header_is_rejected`（401）、`test_non_uuid_identity_header_is_rejected`（403，detail 含 invalid）、`test_forged_org_without_membership_is_rejected`（换 org 头 403）、`test_unknown_member_without_membership_is_rejected`（403）、`test_inactive_membership_is_rejected`（disabled 403）。
-- 会话：`test_sessions.py` 还覆盖新建 201、复用 200、不同会员隔离、越权 404、入口上下文 4096 字节上限 422。
+- 入口上下文：`entry_context` 必须是 JSON 对象，序列化后不超过 2000 字符；`test_oversized_entry_context_is_rejected` 以 2001 字符断言 422，`test_non_object_entry_context_is_rejected` 以字符串断言 422。
+- 会话：`test_sessions.py` 还覆盖新建 201、复用 200、不同会员隔离、越权 404。
 - 消息长度：空、全空白、501 字 422；500 字 201（`test_message_length_validation`）。
 - 增量：`test_incremental_after_cursor` 与 `test_invalid_after_cursor_is_rejected`。
 - 脱敏：`tests/test_contact_masking.py` 覆盖手机、邮箱、微信、座机、QQ 与幂等性，以及 API 出站替换；`tests/offline/test_unread.py` 覆盖未读数只计可见且未读的管家回复。

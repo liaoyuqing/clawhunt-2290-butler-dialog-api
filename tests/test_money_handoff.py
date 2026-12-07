@@ -49,3 +49,29 @@ def test_money_question_is_handed_off_without_generation(client, identity, quest
             or 0
         )
     assert drafts == 0
+
+
+def test_low_similarity_money_question_still_does_not_generate(client, identity):
+    """A money keyword wins even when knowledge similarity is near zero."""
+
+    get_stub_service().calls.clear()
+    session_id, _ = create_session(client, identity)
+    response = send_message(
+        client, identity, session_id, "附近有宠物公园吗，费用怎么算？"
+    )
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["status"] == "handoff_required"
+    assert body["handoff"]["required"] is True
+    assert get_stub_service().calls == []
+
+    with SessionLocal() as db:
+        drafts = int(
+            db.scalar(
+                select(func.count(ButlerMessage.id)).where(
+                    ButlerMessage.source_type == "ai_draft"
+                )
+            )
+            or 0
+        )
+    assert drafts == 0
