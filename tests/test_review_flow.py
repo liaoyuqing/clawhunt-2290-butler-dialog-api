@@ -20,10 +20,10 @@ from app.domain.review import (
 from app.models import ButlerEvent, ButlerMessage
 from tests.support import create_session, latest_draft_id, send_message
 
-MISS_QUESTION = "请问附近有没有可以带宠物散步的公园？"
+MISS_QUESTION = "访客怎么预约会议室呀？"
 
 
-def _create_pending(client, identity):
+def _create_pending(client, identity, kb):
     session_id, _ = create_session(client, identity)
     response = send_message(client, identity, session_id, MISS_QUESTION)
     assert response.status_code == 201, response.text
@@ -43,8 +43,8 @@ def _event_count() -> int:
         )
 
 
-def test_pending_draft_is_not_visible_and_system_prompt_is_returned(client, identity):
-    session_id, draft_id = _create_pending(client, identity)
+def test_pending_draft_is_not_visible_and_system_prompt_is_returned(client, identity, kb):
+    session_id, draft_id = _create_pending(client, identity, kb)
     with SessionLocal() as db:
         draft = db.get(ButlerMessage, draft_id)
         assert draft is not None
@@ -66,8 +66,8 @@ def test_pending_draft_is_not_visible_and_system_prompt_is_returned(client, iden
     assert unread.json()["unread"] == 0
 
 
-def test_approve_makes_draft_visible_and_emits_event(client, identity):
-    session_id, draft_id = _create_pending(client, identity)
+def test_approve_makes_draft_visible_and_emits_event(client, identity, kb):
+    session_id, draft_id = _create_pending(client, identity, kb)
     redis_client = redis.Redis.from_url(get_settings().redis_url, decode_responses=True)
     pubsub = redis_client.pubsub()
     pubsub.subscribe(get_settings().butler_event_channel)
@@ -122,8 +122,8 @@ def test_approve_makes_draft_visible_and_emits_event(client, identity):
     assert _event_count() == 1
 
 
-def test_edit_and_approve_replaces_content_and_masks_contacts(client, identity):
-    session_id, draft_id = _create_pending(client, identity)
+def test_edit_and_approve_replaces_content_and_masks_contacts(client, identity, kb):
+    session_id, draft_id = _create_pending(client, identity, kb)
     edited = "请联系 13900001111 或 member.demo@example.com 预约参观。"
     with SessionLocal() as db:
         original = db.get(ButlerMessage, draft_id).content
@@ -151,8 +151,8 @@ def test_edit_and_approve_replaces_content_and_masks_contacts(client, identity):
         assert event.payload["review_mode"] == "edit_and_approve"
 
 
-def test_reject_keeps_draft_hidden_and_emits_no_event(client, identity):
-    session_id, draft_id = _create_pending(client, identity)
+def test_reject_keeps_draft_hidden_and_emits_no_event(client, identity, kb):
+    session_id, draft_id = _create_pending(client, identity, kb)
     reviewer_id = uuid.uuid4()
     with SessionLocal() as db:
         rejected = reject_draft(
@@ -182,13 +182,13 @@ def test_reject_keeps_draft_hidden_and_emits_no_event(client, identity):
             raise AssertionError("approving a rejected draft must fail")
 
 
-def test_review_queue_lists_only_pending_drafts(client, identity):
-    first_session, first_draft = _create_pending(client, identity)
+def test_review_queue_lists_only_pending_drafts(client, identity, kb):
+    first_session, first_draft = _create_pending(client, identity, kb)
     second_identity = {
         **identity,
         "X-Member-Id": str(uuid.uuid4()),
     }
-    _create_pending(client, second_identity)
+    _create_pending(client, second_identity, kb)
 
     with SessionLocal() as db:
         pending = list_pending_drafts(db, org_id=uuid.UUID(identity["X-Org-Id"]))

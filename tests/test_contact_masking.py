@@ -31,9 +31,9 @@ def test_mask_landline_and_qq():
     assert "12345678" not in masked
 
 
-def test_masked_draft_content_on_member_read(client, identity):
+def test_masked_draft_content_on_member_read(client, identity, kb):
     session_id, _ = create_session(client, identity)
-    response = send_message(client, identity, session_id, "请问园区的访客停车怎么安排？")
+    response = send_message(client, identity, session_id, "访客怎么预约会议室呀？")
     assert response.status_code == 201, response.text
     draft_id = latest_draft_id()
 

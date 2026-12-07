@@ -16,6 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import events
+from app.domain.review_state import StateConflict, transition_status
 from app.models import ButlerEvent, ButlerMessage
 
 
@@ -25,6 +26,13 @@ class DraftNotFoundError(LookupError):
 
 class ReviewConflictError(RuntimeError):
     """Raised when a review action is not valid for the current state."""
+
+
+def _transition(current: str, action: str) -> str:
+    try:
+        return transition_status(current, action)
+    except StateConflict as exc:
+        raise ReviewConflictError(str(exc)) from exc
 
 
 def _now() -> datetime:
@@ -98,10 +106,7 @@ def approve_draft(
     message = _lock_draft(db, draft_id, org_id=org_id)
     if message.review_status == "approved":
         return message
-    if message.review_status != "pending":
-        raise ReviewConflictError(
-            f"cannot approve draft {draft_id} in state {message.review_status!r}"
-        )
+    _transition(message.review_status, "approve")
 
     message.visible_to_member = True
     message.review_status = "approved"
@@ -139,10 +144,7 @@ def edit_and_approve(
     message = _lock_draft(db, draft_id, org_id=org_id)
     if message.review_status == "approved":
         raise ReviewConflictError(f"draft {draft_id} was already approved")
-    if message.review_status != "pending":
-        raise ReviewConflictError(
-            f"cannot approve draft {draft_id} in state {message.review_status!r}"
-        )
+    _transition(message.review_status, "edit")
 
     ai_meta = dict(message.ai_draft or {})
     ai_meta.setdefault("original_content", message.content)
@@ -181,6 +183,7 @@ def reject_draft(
         raise ReviewConflictError(f"draft {draft_id} was already approved")
     if message.review_status == "rejected":
         return message
+    _transition(message.review_status, "reject")
 
     message.visible_to_member = False
     message.review_status = "rejected"

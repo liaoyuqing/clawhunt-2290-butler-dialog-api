@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -30,6 +31,7 @@ class KnowledgeHit:
     content: str
     score: float
     question: str
+    matched_by: str = "similarity"
 
 
 @dataclass(frozen=True)
@@ -67,10 +69,18 @@ class ButlerService(Protocol):
 
 
 _NORMALIZE_RE = re.compile(r"[^\w]+", re.UNICODE)
+SIMILARITY_CAP = 0.89
+
+
+def normalize_question(text: str) -> str:
+    """NFKC, case-fold and strip whitespace/punctuation for exact matching."""
+
+    normalized = unicodedata.normalize("NFKC", text or "").casefold()
+    return _NORMALIZE_RE.sub("", normalized)
 
 
 def _normalize(text: str) -> str:
-    return _NORMALIZE_RE.sub("", text or "").lower()
+    return normalize_question(text)
 
 
 def _bigrams(text: str) -> set[str]:
@@ -114,6 +124,28 @@ def score_question(query: str, question: str, keywords: list[str]) -> float:
     return round(min(score, 1.0), 4)
 
 
+def match_knowledge(
+    query: str,
+    question: str,
+    keywords: list[str],
+    *,
+    similarity_cap: float = SIMILARITY_CAP,
+) -> tuple[float, str]:
+    """Return (score, matched_by) for one knowledge row.
+
+    Only a normalized exact question match scores 1.0 with matched_by=exact.
+    Similarity is capped below the direct-answer band so a high bigram score can
+    never be mistaken for a verbatim knowledge answer.
+    """
+
+    query_norm = normalize_question(query)
+    question_norm = normalize_question(question)
+    if query_norm and query_norm == question_norm:
+        return 1.0, "exact"
+    raw = score_question(query, question, keywords)
+    return round(min(raw, similarity_cap), 4), "similarity"
+
+
 class StubButlerService:
     """Offline implementation used by tests and local development."""
 
@@ -146,7 +178,9 @@ class StubButlerService:
         rows = db.scalars(stmt).all()
         hits: list[KnowledgeHit] = []
         for row in rows:
-            score = score_question(query, row.question, list(row.keywords or []))
+            score, matched_by = match_knowledge(
+                query, row.question, list(row.keywords or [])
+            )
             if score <= 0:
                 continue
             hits.append(
@@ -157,9 +191,10 @@ class StubButlerService:
                     content=row.answer,
                     score=score,
                     question=row.question,
+                    matched_by=matched_by,
                 )
             )
-        hits.sort(key=lambda hit: (-hit.score, hit.title))
+        hits.sort(key=lambda hit: (hit.matched_by != "exact", -hit.score, hit.title))
         return hits[:limit]
 
     def generate_draft(

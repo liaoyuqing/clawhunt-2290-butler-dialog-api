@@ -87,13 +87,28 @@ def test_unpublished_knowledge_is_not_used(client, identity, kb):
     response = send_message(client, identity, session_id, kb[2]["question"])
     assert response.status_code == 201
     body = response.json()
-    if body["status"] == "kb_answered":
-        for message in body["messages"]:
-            for citation in message["citations"]:
-                assert citation["knowledge_id"] != str(entry_id)
-            assert message["content"] != kb[2]["answer"]
-    else:
-        assert body["status"] == "pending_review"
+    assert body["status"] in {"kb_answered", "pending_review", "handoff_required"}
+    for message in body["messages"]:
+        for citation in message["citations"]:
+            assert citation["knowledge_id"] != str(entry_id)
+        assert message["content"] != kb[2]["answer"]
+
+
+def test_low_confidence_question_hands_off_without_generation(client, identity, kb):
+    get_stub_service().calls.clear()
+    session_id, _ = create_session(client, identity)
+    response = send_message(
+        client, identity, session_id, "请问附近有没有可以带宠物散步的公园？"
+    )
+    assert response.status_code == 201
+    body = response.json()
+    assert body["status"] == "handoff_required"
+    assert body["handoff"]["required"] is True
+    assert body["handoff"]["options"] == [{"type": "handoff", "label": "转人工"}]
+    assert all(item["source_type"] != "ai_draft" for item in body["messages"])
+    assert all(
+        call["method"] != "generate_draft" for call in get_stub_service().calls
+    )
 
 
 def test_message_length_validation(client, identity):

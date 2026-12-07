@@ -1,11 +1,8 @@
-"""Pytest wiring for a real PostgreSQL 16 and Redis instance.
+"""Pytest wiring.
 
-Required environment variables:
-    TEST_DATABASE_URL  disposable PostgreSQL 16 database
-    TEST_REDIS_URL     disposable Redis database (tests FLUSHDB it)
-
-The suite applies the Alembic migration once, truncates the business tables
-before every test and flushes the dedicated Redis database.
+PostgreSQL 16 and Redis are only needed for the integration suite. When
+TEST_DATABASE_URL or TEST_REDIS_URL is missing, db-marked tests are skipped so
+that the pure offline suite can run anywhere with plain pytest.
 """
 
 from __future__ import annotations
@@ -20,13 +17,14 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 DATASET = json.loads((ROOT / "data" / "knowledge_qa_30.json").read_text(encoding="utf-8"))
 
-if not os.environ.get("TEST_DATABASE_URL"):
-    raise pytest.UsageError("TEST_DATABASE_URL must point to a disposable PostgreSQL 16 database")
-if not (os.environ.get("TEST_REDIS_URL") or os.environ.get("REDIS_URL")):
-    raise pytest.UsageError("TEST_REDIS_URL must point to a disposable Redis database")
+TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
+TEST_REDIS_URL = os.environ.get("TEST_REDIS_URL") or os.environ.get("REDIS_URL")
+HAS_SERVICES = bool(TEST_DATABASE_URL and TEST_REDIS_URL)
 
-os.environ["DATABASE_URL"] = os.environ["TEST_DATABASE_URL"]
-os.environ["REDIS_URL"] = os.environ.get("TEST_REDIS_URL") or os.environ["REDIS_URL"]
+if TEST_DATABASE_URL:
+    os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+if TEST_REDIS_URL:
+    os.environ["REDIS_URL"] = TEST_REDIS_URL
 
 from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402
@@ -42,7 +40,15 @@ from app.seed import seed_knowledge  # noqa: E402
 BUSINESS_TABLES = "butler_events, butler_messages, butler_sessions, butler_knowledge"
 
 
-@pytest.fixture(scope="session", autouse=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Mark everything outside tests/offline as requiring real services."""
+
+    for item in items:
+        if "offline" not in item.path.parts:
+            item.add_marker(pytest.mark.db)
+
+
+@pytest.fixture(scope="session")
 def migrated_database() -> None:
     config = Config(str(ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(ROOT / "alembic"))
@@ -50,7 +56,18 @@ def migrated_database() -> None:
 
 
 @pytest.fixture(autouse=True)
-def clean_state(migrated_database: None) -> None:
+def clean_state(request: pytest.FixtureRequest) -> None:
+    if request.node.get_closest_marker("db") is None:
+        yield
+        return
+
+    if not HAS_SERVICES:
+        pytest.skip(
+            "PostgreSQL/Redis test services are not configured; "
+            "set TEST_DATABASE_URL and TEST_REDIS_URL"
+        )
+
+    request.getfixturevalue("migrated_database")
     with engine.begin() as connection:
         connection.execute(
             text(f"TRUNCATE TABLE {BUSINESS_TABLES} RESTART IDENTITY CASCADE")

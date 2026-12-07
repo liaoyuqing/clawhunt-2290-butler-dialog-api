@@ -36,8 +36,11 @@ class RateLimiter:
         limit: int,
         window_seconds: int = 60,
         prefix: str = "butler:rl",
+        client: redis.Redis | None = None,
     ) -> None:
-        self._client = redis.Redis.from_url(redis_url, decode_responses=True)
+        # client is injectable so offline unit tests can supply an in-memory
+        # stand-in without opening a socket.
+        self._client = client or redis.Redis.from_url(redis_url, decode_responses=True)
         self._limit = limit
         self._window = window_seconds
         self._prefix = prefix

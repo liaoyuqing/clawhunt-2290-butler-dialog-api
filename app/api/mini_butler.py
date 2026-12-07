@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.db import get_db
+from app.domain.routing import route_confidence
 from app.keywords import detect_money_keyword
 from app.models import ButlerMessage, ButlerSession, utcnow
 from app.rate_limit import RateLimiter, get_rate_limiter
@@ -44,6 +45,7 @@ router = APIRouter(prefix="/api/mini/butler", tags=["mini-butler"])
 
 SYSTEM_REVIEW_PROMPT = "问题已转交管家团队，审核后回复你"
 SYSTEM_HANDOFF_PROMPT = "该问题涉及费用、价格、金额或合同信息，AI 不提供金额计算。已转人工管家处理。"
+SYSTEM_UNCERTAIN_PROMPT = "暂时没有匹配到已审核的知识，已为你转接人工管家。"
 
 
 class MemberIdentity(BaseModel):
@@ -300,28 +302,33 @@ def send_message(
         query=payload.content,
         limit=5,
     )
-    best_hit = hits[0] if hits and hits[0].score >= threshold else None
+    top_score = hits[0].score if hits else 0.0
+    exact_hit = next((hit for hit in hits if hit.matched_by == "exact"), None)
+    decision = route_confidence(
+        top_score, threshold=threshold, exact_match=exact_hit is not None
+    )
 
-    if best_hit is not None:
+    if decision == "kb_answer" and exact_hit is not None:
         answer = _add_message(
             db,
             session,
             role="butler",
             source_type="kb_answer",
-            content=best_hit.content,
+            content=exact_hit.content,
             visible_to_member=True,
             citations=[
                 {
-                    "knowledge_id": str(best_hit.knowledge_id),
-                    "title": best_hit.title,
-                    "category": best_hit.category,
-                    "score": best_hit.score,
+                    "knowledge_id": str(exact_hit.knowledge_id),
+                    "title": exact_hit.title,
+                    "category": exact_hit.category,
+                    "score": exact_hit.score,
                 }
             ],
             meta={
-                "confidence": best_hit.score,
+                "confidence": exact_hit.score,
                 "threshold": threshold,
-                "matched_question": best_hit.question,
+                "matched_by": "exact",
+                "matched_question": exact_hit.question,
             },
         )
         db.commit()
@@ -329,6 +336,29 @@ def send_message(
             session_id=session.id,
             status="kb_answered",
             messages=[_message_out(member_message), _message_out(answer)],
+        )
+
+    if decision == "handoff":
+        handoff_message = _add_message(
+            db,
+            session,
+            role="system",
+            source_type="system_prompt",
+            content=SYSTEM_UNCERTAIN_PROMPT,
+            visible_to_member=True,
+            meta={
+                "handoff": True,
+                "handoff_reason": "low_confidence",
+                "top_kb_score": top_score,
+                "options": [{"type": "handoff", "label": "转人工"}],
+            },
+        )
+        db.commit()
+        return SendMessageOut(
+            session_id=session.id,
+            status="handoff_required",
+            messages=[_message_out(member_message), _message_out(handoff_message)],
+            handoff=HandoffOut(required=True),
         )
 
     try:
@@ -348,7 +378,6 @@ def send_message(
             detail="butler draft generation failed, please retry",
         ) from exc
 
-    top_score = hits[0].score if hits else 0.0
     draft_message = _add_message(
         db,
         session,

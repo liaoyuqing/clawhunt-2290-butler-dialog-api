@@ -1,6 +1,6 @@
 # 会员空间管家对话接口（S3-MINI-079）
 
-会员端管家会话 API。命中已审核知识时逐字返回知识原文并附来源；未命中或低置信时生成 AI 草稿，草稿进入 L1 人工复核队列，复核通过后才对会员可见。涉及费用、价格、合同等金额语义的问题不进入 AI 生成，直接转人工。
+会员端管家会话 API。问题归一化后与已审核知识的 question 完全一致且达到阈值时，逐字返回知识原文并附来源；相似但非逐字的问法不会直答，而是生成 AI 草稿进入 L1 人工复核队列，复核通过后才对会员可见。涉及费用、价格、合同等金额语义的问题不进入 AI 生成，直接转人工。
 
 本仓库是独立可运行的交付件：包含 FastAPI 服务、SQLAlchemy 2 模型、Alembic 迁移、30 条虚构知识/问答评测集、复核领域函数，以及连接真实 PostgreSQL 16 与 Redis 的集成测试。
 
@@ -8,8 +8,8 @@
 
 - 会员管家会话：创建或复用当前 active 会话，记录入口页面与入口上下文。
 - 消息收发：1–500 字校验，同一会员每分钟最多 10 条。
-- 已审核知识直答：相似度达到阈值时返回 `kb_answer`，正文与知识库答案逐字一致，并返回引用来源。
-- AI 草稿复核：未命中/低置信时生成草稿，落库为 `pending` 且 `visible_to_member=false`，会员只能看到系统提示。
+- 已审核知识直答：去空白/全半角/标点/大小写归一后与知识 question 完全一致、且达到阈值时返回 `kb_answer`，正文与知识库答案逐字一致，并返回引用来源。
+- AI 草稿复核：相似但非逐字的问法生成草稿，落库为 `pending` 且 `visible_to_member=false`，会员只能看到系统提示；相似度过低时直接转人工。
 - 复核流转：`approve_draft`、`edit_and_approve`、`reject_draft`、`list_pending_drafts` 四个领域函数，带行锁、幂等与状态冲突保护；批准时写入 outbox 并发布 `butler.reply_ready`。
 - 增量拉取：`after` 游标只返回会员可见消息；未读数按会话统计。
 - 安全边界：金额关键词转人工；联系方式出站脱敏。
@@ -37,7 +37,7 @@ app/
 alembic/                  # 迁移
 data/knowledge_qa_30.json # 30 条虚构知识/问答
 docs/                     # 验收映射、实测日志、OpenAPI
-tests/                    # 31 个集成/单元测试
+tests/                    # 64 个离线单测 + 32 个集成用例
 ```
 
 ## 3. 本地运行
@@ -108,7 +108,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 }
 ```
 
-未命中/低置信响应（节选）：
+**相似但非逐字响应（节选）：**
 
 ```json
 {
@@ -135,10 +135,11 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 1. 校验会话归属与限流；先记会员消息，再判定意图。
 2. 命中金额关键词（费用、价格、多少钱、报价、合同、发票、收费、计费、账单、付款、押金、定金、租金、折扣、优惠、预算、成本）：写转人工系统提示，`stub.calls` 中不会出现 `generate_draft`。
-3. 调用 `ButlerService.search_knowledge`；最高分 `>= BUTLER_KB_THRESHOLD`（默认 0.82）时写 `kb_answer`，正文直接取知识答案原文，引用写入 `citations`。
-4. 否则调用 `generate_draft`，草稿写为 `ai_draft`，`review_status=pending`、`visible_to_member=false`；另写一条系统提示。会员 GET 看不到草稿。
-5. 管家工作台调用复核函数：批准后 `visible_to_member=true`，同一事务写 `butler_events`，提交后发布 Redis 频道 `butler.events` 的 `butler.reply_ready`；编辑批准保留 `ai_draft.original_content`；拒绝不发布事件。
-6. 所有出站消息统一经过联系方式脱敏（手机、座机、邮箱、微信、QQ），占位符为 `[联系方式已隐藏]`。
+3. 对每条已发布知识调用 `match_knowledge`：问题经 NFKC、casefold、去空白/标点后与知识 question **完全相等**时返回 `score=1.0, matched_by=exact`；否则只计算字符 bigram，并把 similarity 分数封顶在 0.89。
+4. 只有 `matched_by=exact` 且 `score >= BUTLER_KB_THRESHOLD`（默认 0.82）才写 `kb_answer`，正文直接取知识答案原文，引用写入 `citations`。相似度再高也不会被当逐字答案直出。
+5. 非直答按置信度分流：相似度 `0.6–0.9` 调用 `generate_draft`，草稿写为 `ai_draft`、`review_status=pending`、`visible_to_member=false`，另写系统提示；相似度 `<0.6` 不调用生成，直接返回转人工系统提示与选项。会员 GET 看不到草稿。
+6. 管家工作台调用复核函数：批准后 `visible_to_member=true`，同一事务写 `butler_events`，提交后发布 Redis 频道 `butler.events` 的 `butler.reply_ready`；编辑批准保留 `ai_draft.original_content`；拒绝不发布事件。
+7. 所有出站消息统一经过联系方式脱敏（手机、座机、邮箱、微信、QQ），占位符为 `[联系方式已隐藏]`。
 
 事件信封字段：`event_id`、`event_type`、`occurred_at`、`org_id`、`site_id`、`aggregate_type`、`aggregate_id`、`payload`。`payload` 含 `session_id`、`message_id`、`member_id`、`reviewer_id`、`review_mode`、`preview`。Redis 不可用时 outbox 行仍在，供补发任务重放。
 
@@ -146,7 +147,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 | 条款 | 实现 | 验证 |
 | --- | --- | --- |
-| 命中阈值逐字直答并带来源 | `send_message` 取 `best_hit.content` 原文，`citations` 记录 knowledge_id/title/category/score | `test_messages_kb.py::test_kb_hit_returns_verbatim_answer_with_citations`、`test_eval_set_all_30_questions_are_answered_verbatim` |
+| 命中阈值逐字直答并带来源 | 归一化完全相等才置 `matched_by=exact` 并取该条 answer 原文；`citations` 记录 knowledge_id/title/category/score | `test_messages_kb.py::test_kb_hit_returns_verbatim_answer_with_citations`、`test_eval_set_all_30_questions_are_answered_verbatim`、`tests/offline/test_exact_match.py` |
 | 未命中会员只见系统提示，GET 不返回 pending 草稿 | 草稿 `visible_to_member=false`；系统提示 `visible_to_member=true` | `test_review_flow.py::test_pending_draft_is_not_visible_and_system_prompt_is_returned` |
 | 批准后草稿出现在 GET 且发事件 | `approve_draft` 置可见并写 outbox；`after_commit` 发布 | `test_review_flow.py::test_approve_makes_draft_visible_and_emits_event` |
 | 金额关键词不生成、转人工 | `detect_money_keyword` 在检索和生成之前短路 | `test_money_handoff.py`（6 个关键词参数化，断言 `stub.calls == []`、无草稿） |
@@ -156,7 +157,17 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ## 8. 测试与实测
 
-测试连接真实 PostgreSQL 16 与 Redis，不使用 SQLite/内存替身。`conftest.py` 会执行 `alembic upgrade head`，每个用例前 TRUNCATE 四张业务表并 `FLUSHDB` 专用 Redis 库。
+测试分两层。`tests/offline/` 不连接任何外部服务，使用 fake repository 与内存 Redis 窗口；其余用例标记为 `db`，连接真实 PostgreSQL 16 与 Redis。缺少 `TEST_DATABASE_URL`/`TEST_REDIS_URL` 时 db 用例自动 skip，不会导致整套测试在 import 阶段失败。
+
+**离线命令（无需任何外部服务）：**
+
+```bash
+python -m pytest -q -m "not db"
+```
+
+本机实测：`64 passed, 32 deselected, 1 warning in 1.67s`。
+
+**全量命令（真实 PostgreSQL 16 + Redis）：**
 
 ```bash
 export TEST_DATABASE_URL='postgresql+psycopg://butler_user:change_me@database.internal:5432/member_butler_test'
@@ -164,13 +175,9 @@ export TEST_REDIS_URL='redis://cache.internal:6379/15'
 python -m pytest -q
 ```
 
-本机实测（专用独立库与 Redis db）：
+本机实测：`96 passed, 1 warning in 120.63s (0:02:00)`。
 
-```text
-31 passed, 1 warning in 107.39s (0:01:47)
-```
-
-覆盖：会话创建/复用/越权、直答逐字与 30 条评测集、阈值与未发布知识、500 字边界、增量游标、复核批准/编辑/拒绝/队列、事件 outbox 与 Redis 频道、6 个金额关键词、第 11 条限流、跨会员隔离、联系方式脱敏。完整记录见 `docs/test-log.md`。
+覆盖：归一化精确匹配与 30 条评测集、相似问法不直答、阈值分流（>=0.9 直答 / 0.6–0.9 草稿 / <0.6 转人工）、会话创建/复用/越权、500 字边界、增量游标、复核批准/编辑/拒绝/队列、事件 outbox 与 Redis 频道、金额关键词、第 11 条限流、跨会员隔离、联系方式脱敏。完整记录见 `docs/test-log.md`。
 
 ## 9. 配置
 
@@ -197,7 +204,8 @@ python -m pytest -q
 ## 11. 已知边界与风险
 
 - 会员身份是桩，生产必须接入会员登录工单，否则请求头可伪造。
-- 检索桩只用于离线验收；真实语义检索/生成由 AI 模块替换，阈值 0.82 需按真实分布回归调参。
+- 检索桩只用于离线验收；真实语义检索/生成由 AI 模块替换，阈值 0.82 需按真实分布回归调参。相似度封顶 0.89 且只有 exact 可直答，避免高 bigram 被误判为逐字命中。
+- 相似度 <0.6 直接转人工，不生成低质量草稿；这是对原“未命中即草稿”的收紧，产品若要求全部落草稿可调整 `route_confidence` 的下限。
 - 单会员在单 org 下只保留一条 active 会话；如产品要求多会话，需要调整部分唯一索引与创建接口语义。
 - Redis 故障时限流降级为单进程内存窗口，多实例部署下不精确；生产应保证 Redis 高可用。
 - 事件发布是提交后 best-effort；Redis 不可用时 outbox 保留，但需要外部补发任务，本仓库不包含调度器。
